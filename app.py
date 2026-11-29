@@ -679,7 +679,10 @@ def volunteer_register():
             try: date.fromisoformat(f.get('date_of_birth',''))
             except ValueError: errors.append('Enter a valid date of birth.')
             if not re.fullmatch(r'[A-Za-z0-9/-]{4,30}',reg): errors.append('Enter a valid university registration number.')
-            if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) or len(email)>254: errors.append('Enter a valid university email.')
+            if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) or len(email)>254:
+                errors.append('Enter a valid university email.')
+            elif not email.endswith('@kristujayanti.com'):
+                errors.append('Use your KJU university email ending in @kristujayanti.com.')
             if not re.fullmatch(r'\+?[0-9().\- ]{7,30}',mobile) or sum(c.isdigit() for c in mobile)<7: errors.append('Enter a valid mobile number.')
             if len(f.get('course','').strip())<2: errors.append('Enter your course or programme.')
             if len(f.get('batch','').strip())<2: errors.append('Enter your batch or cohort.')

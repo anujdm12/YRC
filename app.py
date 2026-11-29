@@ -824,17 +824,25 @@ def registration_decision(application_id):
             conn.rollback()
             flash('Only rejected applications can be returned to review.','error')
         else:
-            try:
-                updated=conn.execute("UPDATE volunteer_applications SET status='PENDING_APPROVAL',rejection_reason='',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='REJECTED'",(application_id,))
-            except DB_INTEGRITY_ERROR:
+            conflict=conn.execute('''SELECT id FROM volunteer_applications
+                WHERE id<>? AND status NOT IN ('REJECTED')
+                AND (LOWER(register_no)=LOWER(?) OR LOWER(email)=LOWER(?) OR mobile=?)
+                LIMIT 1''',(application_id,row['register_no'],row['email'],row['mobile'])).fetchone()
+            if conflict:
                 conn.rollback()
-                flash('An active application already uses this registration number, email, or mobile number.','error')
+                flash('Another active application already uses this registration number, email, or mobile number.','error')
             else:
-                if updated.rowcount!=1:
+                try:
+                    updated=conn.execute("UPDATE volunteer_applications SET status='PENDING_APPROVAL',rejection_reason='',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='REJECTED'",(application_id,))
+                except DB_INTEGRITY_ERROR:
                     conn.rollback()
-                    flash('Application is no longer rejected. No change was made.','error')
+                    flash('An active application already uses this registration number, email, or mobile number.','error')
                 else:
-                    conn.execute("INSERT INTO volunteer_application_history(application_id,actor_admin_id,action,note) VALUES(?,?,'RECONSIDERED',?)",(application_id,session['admin_id'],note)); conn.commit(); flash('Application returned to the review queue.','success')
+                    if updated.rowcount!=1:
+                        conn.rollback()
+                        flash('Application is no longer rejected. No change was made.','error')
+                    else:
+                        conn.execute("INSERT INTO volunteer_application_history(application_id,actor_admin_id,action,note) VALUES(?,?,'RECONSIDERED',?)",(application_id,session['admin_id'],note)); conn.commit(); flash('Application returned to the review queue.','success')
     else:
         conn.rollback()
     return redirect(url_for('registration_management'))

@@ -2129,7 +2129,7 @@ def cohort_mapping_for_register(conn, register_no):
     key=normalize_register_no(register_no)
     if not key: return None
     return conn.execute('''SELECT c.id,c.name,c.admission_year,m.prefix FROM cohort_prefix_mappings m
-        JOIN cohorts c ON c.id=m.cohort_id WHERE m.active=1 AND c.status='active' AND LEFT(?,LENGTH(m.prefix))=m.prefix
+        JOIN cohorts c ON c.id=m.cohort_id WHERE m.active=1 AND c.status='active' AND SUBSTR(?,1,LENGTH(m.prefix))=m.prefix
         ORDER BY LENGTH(m.prefix) DESC,m.prefix LIMIT 1''',(key,)).fetchone()
 
 def normalize_student_name(value):

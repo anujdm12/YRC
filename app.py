@@ -1337,17 +1337,13 @@ def cohort_workspace(cohort_id):
         FROM events e JOIN event_participants p ON p.event_id=e.id JOIN students s ON s.id=p.student_id
         LEFT JOIN attendance a ON a.event_id=e.id AND a.student_id=s.id
         WHERE s.cohort_id=?'''+dept_sql+''' GROUP BY e.id ORDER BY e.event_date DESC,e.id DESC''',event_args).fetchall()
-    leads=conn.execute('''SELECT l.id,l.designation,s.id student_id,s.name,s.register_no,d.id department_id,d.name department_name
-        FROM department_student_leaders l JOIN students s ON s.id=l.student_id JOIN departments d ON d.id=l.department_id
-        WHERE l.active=1 AND s.cohort_id=?'''+dept_sql+' ORDER BY d.name,s.name',(cohort_id,*dept_args)).fetchall()
     departments=conn.execute('''SELECT DISTINCT d.id,d.name FROM departments d JOIN students s ON s.department_id=d.id
         WHERE s.cohort_id=?'''+dept_sql+' ORDER BY d.name',(cohort_id,*dept_args)).fetchall()
-    candidates={}
-    for department in departments:
-        candidates[department['id']]=conn.execute('''SELECT id,name,register_no FROM students
-            WHERE cohort_id=? AND department_id=? AND department_verification='verified'
-            AND id NOT IN (SELECT student_id FROM department_student_leaders WHERE department_id=? AND active=1)
-            ORDER BY name''',(cohort_id,department['id'],department['id'])).fetchall()
+    department_ids=[department['id'] for department in departments]
+    convenors=conn.execute('''SELECT c.id,c.name,c.coordinator_title,c.phone,c.email,c.photo,d.name department_name
+        FROM student_convenors c JOIN departments d ON d.id=c.department_id
+        WHERE c.active=1 AND d.status='active' AND c.department_id IN ('''+','.join('?' for _ in department_ids)+''')
+        ORDER BY d.name,c.sort_order,c.id''',tuple(department_ids)).fetchall() if department_ids else []
     year_rows=conn.execute('SELECT year,COUNT(*) total FROM students WHERE cohort_id=?'+dept_sql+' GROUP BY year ORDER BY year',(cohort_id,*dept_args)).fetchall()
     recent=conn.execute('''SELECT a.action,a.created_at,a.old_value,a.new_value FROM admin_audit_logs a
         WHERE a.entity_type='student' AND EXISTS(SELECT 1 FROM students s WHERE s.id=a.entity_id AND s.cohort_id=?'''+dept_sql+''')
@@ -1368,12 +1364,16 @@ def cohort_workspace(cohort_id):
         eligibility=semester_eligibility_many(int(selected_semester),active_ids)
     eligibility_summary={key:sum(1 for item in eligibility.values() if item['status']==key) for key in ('ELIGIBLE','NOT_ELIGIBLE','PENDING_VERIFICATION','INCOMPLETE_RECORDS')}
     mapping_count=conn.execute('SELECT COUNT(*) FROM cohort_prefix_mappings WHERE cohort_id=?',(cohort_id,)).fetchone()[0] if g.admin['role']=='super_admin' else 0
+    application_count=conn.execute('SELECT COUNT(*) FROM volunteer_applications WHERE LOWER(TRIM(batch))=LOWER(TRIM(?))',(cohort['name'],)).fetchone()[0] if g.admin['role']=='super_admin' else 0
+    legacy_student_count=conn.execute('SELECT COUNT(*) FROM students WHERE cohort_id IS NULL AND LOWER(TRIM(cohort))=LOWER(TRIM(?))',(cohort['name'],)).fetchone()[0] if g.admin['role']=='super_admin' else 0
+    can_delete_batch=(g.admin['role']=='super_admin' and not student_rows and not mapping_count and not application_count and not legacy_student_count)
     pending=conn.execute("SELECT id,register_no,name,department,year,cohort FROM students WHERE cohort_verification='pending' AND cohort_id=?"+dept_sql+' ORDER BY name',(cohort_id,*dept_args)).fetchall()
     conn.commit()
     return render_template('cohort_workspace.html',cohort=cohort,section=section,students=students,
-        all_students=student_rows,all_cohorts=all_cohorts,events=events,leads=leads,departments=departments,candidates=candidates,
+        all_students=student_rows,all_cohorts=all_cohorts,events=events,convenors=convenors,departments=departments,
         year_rows=year_rows,recent=recent,prefixes=prefixes,semesters=semesters,selected_semester=selected_semester,
-        eligibility=eligibility,eligibility_summary=eligibility_summary,pending=pending,mapping_count=mapping_count)
+        eligibility=eligibility,eligibility_summary=eligibility_summary,pending=pending,mapping_count=mapping_count,
+        application_count=application_count,legacy_student_count=legacy_student_count,can_delete_batch=can_delete_batch)
 
 @app.get('/cohorts/<int:cohort_id>/export.csv')
 @login_required

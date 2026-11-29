@@ -825,6 +825,8 @@ def registration_delete(application_id):
         except Exception:
             conn.rollback(); app.logger.exception('Could not delete volunteer application %s',application_id)
             flash('The application could not be deleted. Please try again.','error')
+    return redirect(url_for('registration_management'))
+
 @app.post('/registrations/settings')
 @central_admin_required
 def registration_settings_update():

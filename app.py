@@ -313,7 +313,7 @@ DEPARTMENT_ADMIN_ENDPOINTS={
     'events','event_detail','event_eligibility_update','event_delete','event_semester_update','recommend','select_student','select_multiple_students','import_event_participants',
     'remove_participant','attendance_page','attendance_event_csv','mark_attendance','mark_all_present',
     'semester_list','semester_detail','semester_report_csv','eligibility','event_permanent_delete',
-    'registration_management','registration_decision','registration_export',
+    'registration_management','registration_decision','registration_export','registration_delete',
 }
 DEPARTMENT_ADMIN_READ_ONLY_POSTS={'semester_detail'}
 
@@ -805,6 +805,26 @@ def registration_decision(application_id):
         conn.execute("INSERT INTO volunteer_application_history(application_id,actor_admin_id,action,note) VALUES(?,?,'RECONSIDERED',?)",(application_id,session['admin_id'],note)); conn.commit(); flash('Application returned to the review queue.','success')
     return redirect(url_for('registration_management'))
 
+@app.post('/registrations/<int:application_id>/delete')
+@registration_manager_required
+def registration_delete(application_id):
+    conn=db()
+    conn.execute('BEGIN' if USING_POSTGRES else 'BEGIN IMMEDIATE')
+    row=conn.execute('SELECT * FROM volunteer_applications WHERE id=?'+(' FOR UPDATE' if USING_POSTGRES else ''),(application_id,)).fetchone()
+    if not row:
+        conn.rollback(); flash('Application was not found.','error')
+    elif g.admin['role']=='department_admin' and row['department_id'] not in g.admin_department_ids:
+        conn.rollback(); return 'Application not found.',404
+    elif row['status']=='APPROVED' or row['student_id']:
+        conn.rollback(); flash('Approved applications cannot be deleted because they are linked to volunteer accounts.','error')
+    else:
+        try:
+            audit('Volunteer application deleted','volunteer_application',application_id,{'status':row['status']},'deleted')
+            conn.execute('DELETE FROM volunteer_applications WHERE id=? AND status<>\'APPROVED\'',(application_id,))
+            conn.commit(); flash('Application deleted. The action is recorded in the audit log.','success')
+        except Exception:
+            conn.rollback(); app.logger.exception('Could not delete volunteer application %s',application_id)
+            flash('The application could not be deleted. Please try again.','error')
 @app.post('/registrations/settings')
 @central_admin_required
 def registration_settings_update():

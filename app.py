@@ -1364,16 +1364,12 @@ def cohort_workspace(cohort_id):
         eligibility=semester_eligibility_many(int(selected_semester),active_ids)
     eligibility_summary={key:sum(1 for item in eligibility.values() if item['status']==key) for key in ('ELIGIBLE','NOT_ELIGIBLE','PENDING_VERIFICATION','INCOMPLETE_RECORDS')}
     mapping_count=conn.execute('SELECT COUNT(*) FROM cohort_prefix_mappings WHERE cohort_id=?',(cohort_id,)).fetchone()[0] if g.admin['role']=='super_admin' else 0
-    application_count=conn.execute('SELECT COUNT(*) FROM volunteer_applications WHERE LOWER(TRIM(batch))=LOWER(TRIM(?))',(cohort['name'],)).fetchone()[0] if g.admin['role']=='super_admin' else 0
-    legacy_student_count=conn.execute('SELECT COUNT(*) FROM students WHERE cohort_id IS NULL AND LOWER(TRIM(cohort))=LOWER(TRIM(?))',(cohort['name'],)).fetchone()[0] if g.admin['role']=='super_admin' else 0
-    can_delete_batch=(g.admin['role']=='super_admin' and not student_rows and not mapping_count and not application_count and not legacy_student_count)
     pending=conn.execute("SELECT id,register_no,name,department,year,cohort FROM students WHERE cohort_verification='pending' AND cohort_id=?"+dept_sql+' ORDER BY name',(cohort_id,*dept_args)).fetchall()
     conn.commit()
     return render_template('cohort_workspace.html',cohort=cohort,section=section,students=students,
         all_students=student_rows,all_cohorts=all_cohorts,events=events,convenors=convenors,departments=departments,
         year_rows=year_rows,recent=recent,prefixes=prefixes,semesters=semesters,selected_semester=selected_semester,
-        eligibility=eligibility,eligibility_summary=eligibility_summary,pending=pending,mapping_count=mapping_count,
-        application_count=application_count,legacy_student_count=legacy_student_count,can_delete_batch=can_delete_batch)
+        eligibility=eligibility,eligibility_summary=eligibility_summary,pending=pending,mapping_count=mapping_count)
 
 @app.post('/cohorts/<int:cohort_id>/students/<int:sid>/remove')
 @login_required
@@ -1517,22 +1513,25 @@ def cohort_status_update(cohort_id):
 @login_required
 def cohort_delete(cohort_id):
     if g.admin['role']!='super_admin': return 'This action is restricted to Super Admins.',403
-    conn=db()
-    row=conn.execute('SELECT name FROM cohorts WHERE id=?',(cohort_id,)).fetchone()
+    conn=db(); conn.execute('BEGIN' if USING_POSTGRES else 'BEGIN IMMEDIATE')
+    row=conn.execute('SELECT name FROM cohorts WHERE id=?'+(' FOR UPDATE' if USING_POSTGRES else ''),(cohort_id,)).fetchone()
     if not row:
+        conn.rollback()
         flash('Batch not found.','error'); return redirect(url_for('cohort_management'))
-    has_records=conn.execute('''SELECT
-        EXISTS(SELECT 1 FROM students WHERE cohort_id=?) OR
-        EXISTS(SELECT 1 FROM students WHERE cohort_id IS NULL AND LOWER(TRIM(cohort))=LOWER(TRIM(?))) OR
-        EXISTS(SELECT 1 FROM cohort_prefix_mappings WHERE cohort_id=?) OR
-        EXISTS(SELECT 1 FROM volunteer_applications WHERE LOWER(TRIM(batch))=LOWER(TRIM(?)))''',
-        (cohort_id,row['name'],cohort_id,row['name'])).fetchone()[0]
-    if has_records:
-        flash('This batch still has volunteers, registration mappings, or applications. Archive it to preserve its history.','error')
-        return redirect(url_for('cohort_management'))
-    audit('Empty cohort deleted','cohort',cohort_id,row['name'],'deleted')
+    student_match="cohort_id=? OR (cohort_id IS NULL AND LOWER(TRIM(cohort))=LOWER(TRIM(?)))"
+    volunteer_count=conn.execute('SELECT COUNT(*) FROM students WHERE '+student_match,(cohort_id,row['name'])).fetchone()[0]
+    application_count=conn.execute('SELECT COUNT(*) FROM volunteer_applications WHERE LOWER(TRIM(batch))=LOWER(TRIM(?))',(row['name'],)).fetchone()[0]
+    prefixes=conn.execute('SELECT prefix,active FROM cohort_prefix_mappings WHERE cohort_id=?',(cohort_id,)).fetchall()
+    conn.execute("UPDATE students SET cohort='Pending verification',cohort_id=NULL,cohort_verification='pending',updated_at=CURRENT_TIMESTAMP WHERE "+student_match,(cohort_id,row['name']))
+    conn.execute("UPDATE volunteer_applications SET batch='Pending verification',updated_at=CURRENT_TIMESTAMP WHERE LOWER(TRIM(batch))=LOWER(TRIM(?))",(row['name'],))
+    if prefixes:
+        conn.execute('DELETE FROM cohort_prefix_mappings WHERE cohort_id=?',(cohort_id,))
+        audit('Batch registration prefixes removed with batch','cohort',cohort_id,
+              [{'prefix':item['prefix'],'active':item['active']} for item in prefixes],'removed')
+    audit('Batch deleted; linked records returned to review','cohort',cohort_id,row['name'],
+          {'volunteers_returned_to_review':volunteer_count,'applications_returned_to_review':application_count})
     conn.execute('DELETE FROM cohorts WHERE id=?',(cohort_id,)); conn.commit()
-    flash(f'{row["name"]} was deleted.','success')
+    flash(f'{row["name"]} was deleted. {volunteer_count} volunteer(s) and {application_count} application(s) were kept and returned to batch review; attendance, credits, and academic history remain.','success')
     return redirect(url_for('cohort_management'))
 
 @app.post('/students/<int:sid>/cohort-assign')

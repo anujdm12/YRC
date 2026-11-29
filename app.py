@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS departments(id INTEGER PRIMARY KEY, name TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS admin_department_assignments(id INTEGER PRIMARY KEY, admin_id INTEGER NOT NULL REFERENCES admins(id) ON DELETE CASCADE, department_id INTEGER NOT NULL REFERENCES departments(id) ON DELETE CASCADE, role TEXT NOT NULL DEFAULT 'department_admin', can_manage_volunteers INTEGER NOT NULL DEFAULT 0, can_manage_events INTEGER NOT NULL DEFAULT 0, can_view_reports INTEGER NOT NULL DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(admin_id,department_id));
 CREATE TABLE IF NOT EXISTS cohorts(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, admission_year INTEGER, status TEXT NOT NULL DEFAULT 'active', created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS cohort_departments(cohort_id INTEGER NOT NULL REFERENCES cohorts(id) ON DELETE CASCADE, department_id INTEGER NOT NULL REFERENCES departments(id) ON DELETE CASCADE, created_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(cohort_id,department_id));
+CREATE TABLE IF NOT EXISTS cohort_prefix_mappings(prefix TEXT PRIMARY KEY, cohort_id INTEGER NOT NULL REFERENCES cohorts(id), active INTEGER NOT NULL DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS students(id INTEGER PRIMARY KEY, register_no TEXT UNIQUE NOT NULL, name TEXT NOT NULL, department TEXT NOT NULL, department_id INTEGER REFERENCES departments(id), department_verification TEXT NOT NULL DEFAULT 'pending', class_name TEXT NOT NULL DEFAULT '', section TEXT NOT NULL DEFAULT '', year INTEGER NOT NULL, email TEXT, phone TEXT, yrc_status TEXT NOT NULL DEFAULT 'Active', cohort TEXT NOT NULL DEFAULT '2026 batch', cohort_id INTEGER REFERENCES cohorts(id), cohort_verification TEXT NOT NULL DEFAULT 'pending', created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS department_transfers(id INTEGER PRIMARY KEY, student_id INTEGER NOT NULL REFERENCES students(id), from_department_id INTEGER REFERENCES departments(id), to_department_id INTEGER NOT NULL REFERENCES departments(id), approved_by INTEGER REFERENCES admins(id), performed_by INTEGER REFERENCES admins(id), reason TEXT NOT NULL DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS student_accounts(id INTEGER PRIMARY KEY, student_id INTEGER UNIQUE NOT NULL REFERENCES students(id) ON DELETE CASCADE, password_hash TEXT NOT NULL, session_token TEXT NOT NULL DEFAULT '', updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -118,7 +119,6 @@ def process_convenor_photo(upload):
 def init_db():
     conn = connect_db(DB_PATH)
     conn.executescript(SCHEMA)
-    conn.execute('DROP TABLE IF EXISTS cohort_prefix_mappings')
     conn.execute('INSERT OR IGNORE INTO volunteer_registration_settings(id,is_open) VALUES(1,1)')
     conn.execute("UPDATE volunteer_applications SET status='PENDING_APPROVAL',verification_token_hash='',updated_at=CURRENT_TIMESTAMP WHERE status='PENDING_VERIFICATION'")
     admin_columns={row[1] for row in conn.execute('PRAGMA table_info(admins)')}
@@ -306,7 +306,7 @@ def csrf_context():
     return {'csrf_token':session['_csrf_token'],'can_review_registrations':can_review}
 
 DEPARTMENT_ADMIN_ENDPOINTS={
-    'dashboard','students','student_detail','student_edit','student_status','student_delete','student_remove',
+    'dashboard','students','student_detail','student_edit','student_status','student_delete','student_remove','cohort_workspace','cohort_export','cohort_participation_export',
     'import_students','issue_student_credentials','cohort_management','cohort_create','student_cohort_assign',
     'events','event_detail','event_eligibility_update','event_delete','event_semester_update','recommend','select_student','select_multiple_students','import_event_participants',
     'remove_participant','attendance_page','attendance_event_csv','mark_attendance','mark_all_present',
@@ -371,7 +371,7 @@ def login_required(fn):
             if not g.admin_department_id: return 'Department administrator access is not assigned to one active department.',403
             if request.endpoint not in DEPARTMENT_ADMIN_ENDPOINTS: return 'This section is restricted to Super Admins.',403
             if request.method=='POST' and request.endpoint in DEPARTMENT_ADMIN_READ_ONLY_POSTS: return 'Semester criteria and settings are managed by Super Admins.',403
-            if request.endpoint in ('cohort_mapping_save','cohort_mapping_toggle','cohort_status_update'):
+            if request.endpoint in ('cohort_mapping_save','cohort_mapping_toggle','cohort_status_update','cohort_settings_update','cohort_delete'):
                 return 'Registration mappings and global batch status are managed by Super Admins.',403
             if 'sid' in kwargs and not student_belongs_to_admin_department(kwargs['sid']): return 'Volunteer not found.',404
             if 'eid' in kwargs and not event_belongs_to_admin_department(kwargs['eid']): return 'Event not found.',404
@@ -1236,6 +1236,8 @@ def students():
             register_no=f['register_no'].strip().upper(); requested_cohort=f.get('cohort','').strip()
             if requested_cohort:
                 cohort=requested_cohort; cohort_id=ensure_cohort(conn,cohort); verification='manual'
+            elif g.admin['role']=='super_admin' and (mapping:=cohort_mapping_for_register(conn,register_no)):
+                cohort=mapping['name']; cohort_id=mapping['id']; verification='automatic'
             else:
                 cohort='Pending verification'; cohort_id=None; verification='pending'
             if g.admin['role']=='department_admin' and cohort_id:
@@ -1300,7 +1302,138 @@ def cohort_management():
         item['suggested_cohort_name']=suggestion['name'] if suggestion else ''
         pending.append(item)
     active_mapping_count=sum(1 for row in mappings if row['active'] and row['cohort_status']=='active')
-    return render_template('cohorts.html',cohorts=cohorts,mappings=mappings,pending=pending,active_mapping_count=active_mapping_count)
+    stats={
+        'batches':len(cohorts),
+        'volunteers':sum(row['volunteer_count'] for row in cohorts),
+        'active':sum(1 for row in cohorts if row['status']=='active'),
+        'archived':sum(1 for row in cohorts if row['status']=='archived'),
+    }
+    return render_template('cohorts.html',cohorts=cohorts,stats=stats,pending=pending)
+
+@app.get('/cohorts/<int:cohort_id>')
+@login_required
+def cohort_workspace(cohort_id):
+    conn=db(); cohort=conn.execute('SELECT * FROM cohorts WHERE id=?',(cohort_id,)).fetchone()
+    if not cohort: return 'Batch not found.',404
+    section=request.args.get('section','overview')
+    allowed_sections={'overview','volunteers','events','leadership','academic','reports','settings'}
+    if section not in allowed_sections: section='overview'
+    q=request.args.get('q','').strip(); status=request.args.get('status','')
+    dept_sql=f' AND s.department_id IN ({",".join("?" for _ in g.admin_department_ids)})' if g.admin['role']=='department_admin' else ''
+    dept_args=tuple(g.admin_department_ids) if dept_sql else ()
+    student_rows=conn.execute('''SELECT s.*,(SELECT COUNT(DISTINCT a.event_id) FROM attendance a WHERE a.student_id=s.id AND a.status='Present') event_count,
+        (SELECT COALESCE(SUM(a.credit_points),0) FROM attendance a WHERE a.student_id=s.id AND a.status='Present') credits
+        FROM students s WHERE s.cohort_id=?'''+dept_sql+' ORDER BY s.name,s.register_no',(cohort_id,*dept_args)).fetchall()
+    students=list(student_rows)
+    if q:
+        needle=q.casefold(); students=[row for row in students if needle in row['name'].casefold() or needle in row['register_no'].casefold()]
+    if status in ('Active','Inactive','Removed'):
+        students=[row for row in students if row['yrc_status']==status]
+    event_args=[cohort_id,*dept_args]
+    events=conn.execute('''SELECT e.id,e.name,e.event_date,e.status,e.semester,
+        COUNT(DISTINCT CASE WHEN p.selection_status='Selected' THEN p.student_id END) selected_count,
+        COUNT(DISTINCT CASE WHEN a.status='Present' THEN a.student_id END) present_count,
+        COALESCE(SUM(CASE WHEN a.status='Present' THEN a.credit_points ELSE 0 END),0) credits
+        FROM events e JOIN event_participants p ON p.event_id=e.id JOIN students s ON s.id=p.student_id
+        LEFT JOIN attendance a ON a.event_id=e.id AND a.student_id=s.id
+        WHERE s.cohort_id=?'''+dept_sql+''' GROUP BY e.id ORDER BY e.event_date DESC,e.id DESC''',event_args).fetchall()
+    leads=conn.execute('''SELECT l.id,l.designation,s.id student_id,s.name,s.register_no,d.id department_id,d.name department_name
+        FROM department_student_leaders l JOIN students s ON s.id=l.student_id JOIN departments d ON d.id=l.department_id
+        WHERE l.active=1 AND s.cohort_id=?'''+dept_sql+' ORDER BY d.name,s.name',(cohort_id,*dept_args)).fetchall()
+    departments=conn.execute('''SELECT DISTINCT d.id,d.name FROM departments d JOIN students s ON s.department_id=d.id
+        WHERE s.cohort_id=?'''+dept_sql+' ORDER BY d.name',(cohort_id,*dept_args)).fetchall()
+    candidates={}
+    for department in departments:
+        candidates[department['id']]=conn.execute('''SELECT id,name,register_no FROM students
+            WHERE cohort_id=? AND department_id=? AND department_verification='verified'
+            AND id NOT IN (SELECT student_id FROM department_student_leaders WHERE department_id=? AND active=1)
+            ORDER BY name''',(cohort_id,department['id'],department['id'])).fetchall()
+    year_rows=conn.execute('SELECT year,COUNT(*) total FROM students WHERE cohort_id=?'+dept_sql+' GROUP BY year ORDER BY year',(cohort_id,*dept_args)).fetchall()
+    recent=conn.execute('''SELECT a.action,a.created_at,a.old_value,a.new_value FROM admin_audit_logs a
+        WHERE a.entity_type='student' AND EXISTS(SELECT 1 FROM students s WHERE s.id=a.entity_id AND s.cohort_id=?'''+dept_sql+''')
+        ORDER BY a.created_at DESC,a.id DESC LIMIT 8''',(cohort_id,*dept_args)).fetchall()
+    if not recent:
+        recent=conn.execute("SELECT action,created_at,old_value,new_value FROM admin_audit_logs WHERE entity_type='cohort' AND entity_id=? ORDER BY created_at DESC,id DESC LIMIT 8",(cohort_id,)).fetchall()
+    prefixes=conn.execute('SELECT prefix,active FROM cohort_prefix_mappings WHERE cohort_id=? ORDER BY prefix',(cohort_id,)).fetchall() if g.admin['role']=='super_admin' else []
+    all_cohorts=conn.execute('SELECT id,name FROM cohorts WHERE status=\'active\' ORDER BY name').fetchall() if g.admin['role']=='super_admin' else conn.execute(f'''SELECT DISTINCT c.id,c.name FROM cohorts c WHERE c.status='active' AND (
+        EXISTS(SELECT 1 FROM cohort_departments x WHERE x.cohort_id=c.id AND x.department_id IN ({','.join('?' for _ in g.admin_department_ids)}))
+        OR EXISTS(SELECT 1 FROM students s WHERE s.cohort_id=c.id AND s.department_id IN ({','.join('?' for _ in g.admin_department_ids)}))) ORDER BY c.name''',(*g.admin_department_ids,*g.admin_department_ids)).fetchall()
+    if not any(item['id']==cohort_id for item in all_cohorts): all_cohorts=list(all_cohorts)+[{'id':cohort_id,'name':cohort['name']}]
+    semesters=conn.execute('SELECT * FROM semesters ORDER BY id').fetchall()
+    selected_semester=request.args.get('semester','1')
+    if selected_semester not in ('1','2','3','4'): selected_semester='1'
+    eligibility={}
+    active_ids=[row['id'] for row in student_rows if row['yrc_status']=='Active']
+    if active_ids:
+        eligibility=semester_eligibility_many(int(selected_semester),active_ids)
+    eligibility_summary={key:sum(1 for item in eligibility.values() if item['status']==key) for key in ('ELIGIBLE','NOT_ELIGIBLE','PENDING_VERIFICATION','INCOMPLETE_RECORDS')}
+    mapping_count=conn.execute('SELECT COUNT(*) FROM cohort_prefix_mappings WHERE cohort_id=?',(cohort_id,)).fetchone()[0] if g.admin['role']=='super_admin' else 0
+    pending=conn.execute("SELECT id,register_no,name,department,year,cohort FROM students WHERE cohort_verification='pending' AND cohort_id=?"+dept_sql+' ORDER BY name',(cohort_id,*dept_args)).fetchall()
+    conn.commit()
+    return render_template('cohort_workspace.html',cohort=cohort,section=section,students=students,
+        all_students=student_rows,all_cohorts=all_cohorts,events=events,leads=leads,departments=departments,candidates=candidates,
+        year_rows=year_rows,recent=recent,prefixes=prefixes,semesters=semesters,selected_semester=selected_semester,
+        eligibility=eligibility,eligibility_summary=eligibility_summary,pending=pending,mapping_count=mapping_count)
+
+@app.get('/cohorts/<int:cohort_id>/export.csv')
+@login_required
+def cohort_export(cohort_id):
+    conn=db(); cohort=conn.execute('SELECT id,name FROM cohorts WHERE id=?',(cohort_id,)).fetchone()
+    if not cohort: return 'Batch not found.',404
+    dept_sql=f' AND s.department_id IN ({",".join("?" for _ in g.admin_department_ids)})' if g.admin['role']=='department_admin' else ''
+    dept_args=tuple(g.admin_department_ids) if dept_sql else ()
+    rows=conn.execute('''SELECT s.register_no,s.name,s.department,s.class_name,s.section,s.year,s.yrc_status,s.cohort,
+        COUNT(DISTINCT CASE WHEN a.status='Present' THEN a.event_id END) events,
+        COALESCE(SUM(CASE WHEN a.status='Present' THEN a.credit_points ELSE 0 END),0) credits
+        FROM students s LEFT JOIN attendance a ON a.student_id=s.id WHERE s.cohort_id=?'''+dept_sql+
+        ' GROUP BY s.id ORDER BY s.name,s.register_no',(cohort_id,*dept_args)).fetchall()
+    output=io.StringIO(newline=''); writer=csv.writer(output)
+    writer.writerow(['Register Number','Name','Department','Course','Section','Academic Year','Status','Batch','Events Attended','Credits'])
+    for row in rows:
+        writer.writerow([("'"+str(row[key]) if isinstance(row[key],str) and row[key].lstrip().startswith(('=','+','-','@')) else row[key]) for key in ('register_no','name','department','class_name','section','year','yrc_status','cohort','events','credits')])
+    return Response('\ufeff'+output.getvalue(),mimetype='text/csv; charset=utf-8',headers={'Content-Disposition':f'attachment; filename="batch-{cohort_id}-volunteers.csv"'})
+
+@app.get('/cohorts/<int:cohort_id>/participation.csv')
+@login_required
+def cohort_participation_export(cohort_id):
+    conn=db(); cohort=conn.execute('SELECT id,name FROM cohorts WHERE id=?',(cohort_id,)).fetchone()
+    if not cohort: return 'Batch not found.',404
+    dept_sql=f' AND s.department_id IN ({",".join("?" for _ in g.admin_department_ids)})' if g.admin['role']=='department_admin' else ''
+    dept_args=tuple(g.admin_department_ids) if dept_sql else ()
+    rows=conn.execute('''SELECT s.register_no,s.name,s.department,e.name event_name,e.event_date,e.semester,
+        p.selection_status,a.status attendance,a.credit_points
+        FROM event_participants p JOIN students s ON s.id=p.student_id JOIN events e ON e.id=p.event_id
+        LEFT JOIN attendance a ON a.event_id=p.event_id AND a.student_id=p.student_id
+        WHERE s.cohort_id=?'''+dept_sql+' ORDER BY e.event_date DESC,e.name,s.name',(cohort_id,*dept_args)).fetchall()
+    output=io.StringIO(newline=''); writer=csv.writer(output)
+    writer.writerow(['Batch','Register Number','Name','Department','Event','Event Date','Semester','Selection','Attendance','Credits'])
+    for row in rows:
+        values=[cohort['name'],row['register_no'],row['name'],row['department'],row['event_name'],row['event_date'],row['semester'] or '',row['selection_status'],row['attendance'] or 'Not marked',row['credit_points'] or 0]
+        writer.writerow([("'"+str(value) if isinstance(value,str) and value.lstrip().startswith(('=','+','-','@')) else value) for value in values])
+    return Response('\ufeff'+output.getvalue(),mimetype='text/csv; charset=utf-8',headers={'Content-Disposition':f'attachment; filename="batch-{cohort_id}-participation.csv"'})
+
+@app.post('/cohorts/<int:cohort_id>/settings')
+@login_required
+def cohort_settings_update(cohort_id):
+    if g.admin['role']!='super_admin': return 'Batch settings are managed by Super Admins.',403
+    name=' '.join(request.form.get('name','').split()).strip(); raw_year=request.form.get('admission_year','').strip()
+    try: year=int(raw_year) if raw_year else None
+    except ValueError: year=-1
+    if not name or len(name)>100 or year==-1 or (year is not None and year not in range(2000,2201)):
+        flash('Enter a batch name and a valid admission year.','error'); return redirect(url_for('cohort_workspace',cohort_id=cohort_id,section='settings'))
+    conn=db(); conn.execute('BEGIN' if USING_POSTGRES else 'BEGIN IMMEDIATE')
+    cohort=conn.execute('SELECT name,admission_year FROM cohorts WHERE id=?',(cohort_id,)).fetchone()
+    if not cohort:
+        conn.rollback(); return 'Batch not found.',404
+    try:
+        conn.execute('UPDATE cohorts SET name=?,admission_year=? WHERE id=?',(name,year,cohort_id))
+        conn.execute('UPDATE students SET cohort=?,updated_at=CURRENT_TIMESTAMP WHERE cohort_id=? OR (cohort_id IS NULL AND LOWER(TRIM(cohort))=LOWER(TRIM(?)))',(name,cohort_id,cohort['name']))
+        conn.execute('UPDATE volunteer_applications SET batch=?,updated_at=CURRENT_TIMESTAMP WHERE LOWER(TRIM(batch))=LOWER(TRIM(?))',(name,cohort['name']))
+        audit('Cohort details updated','cohort',cohort_id,{'name':cohort['name'],'admission_year':cohort['admission_year']},{'name':name,'admission_year':year})
+        conn.commit(); flash('Batch details saved. Volunteer assignments and histories were preserved.','success')
+    except DB_INTEGRITY_ERROR:
+        conn.rollback(); flash('A batch with that name already exists.','error')
+    return redirect(url_for('cohort_workspace',cohort_id=cohort_id,section='settings'))
 
 @app.post('/cohorts/create')
 @login_required
@@ -1332,15 +1465,15 @@ def cohort_mapping_save():
     prefix=request.form.get('prefix','').strip()
     try: cohort_id=int(request.form.get('cohort_id',''))
     except (TypeError,ValueError): cohort_id=0
-    cohort=db().execute("SELECT name FROM cohorts WHERE id=? AND status='active'",(cohort_id,)).fetchone()
+    cohort=db().execute("SELECT id,name FROM cohorts WHERE id=? AND status='active'",(cohort_id,)).fetchone()
     if not re.fullmatch(r'[0-9]{2,4}',prefix) or not cohort:
-        flash('Use a two to four digit registration prefix and choose a cohort.','error'); return redirect(url_for('cohort_management'))
+        flash('Use a two to four digit registration prefix and choose a cohort.','error'); return redirect(url_for('cohort_workspace',cohort_id=cohort_id,section='settings') if cohort_id else url_for('cohort_management'))
     previous=db().execute('SELECT cohort_id FROM cohort_prefix_mappings WHERE prefix=?',(prefix,)).fetchone()
     db().execute('''INSERT INTO cohort_prefix_mappings(prefix,cohort_id,active) VALUES(?,?,1)
         ON CONFLICT(prefix) DO UPDATE SET cohort_id=excluded.cohort_id,active=1''',(prefix,cohort_id))
     audit('Cohort registration prefix configured','cohort_prefix',None,f'{prefix}: {previous["cohort_id"] if previous else "unmapped"}',f'{prefix}: {cohort["name"]}'); db().commit()
     flash(f'Registration prefix {prefix} now maps to {cohort["name"]}. New records only will use this mapping.','success')
-    return redirect(url_for('cohort_management'))
+    return redirect(url_for('cohort_workspace',cohort_id=cohort['id'],section='settings'))
 
 @app.post('/cohorts/mappings/<prefix>/toggle')
 @login_required
@@ -1351,7 +1484,7 @@ def cohort_mapping_toggle(prefix):
     active=0 if row['active'] else 1
     db().execute('UPDATE cohort_prefix_mappings SET active=? WHERE prefix=?',(active,prefix))
     audit('Cohort registration prefix status changed','cohort_prefix',None,f'{prefix}: {row["active"]}',f'{prefix}: {active}'); db().commit()
-    flash('Registration prefix mapping updated.','success'); return redirect(url_for('cohort_management'))
+    flash('Registration prefix mapping updated.','success'); return redirect(url_for('cohort_workspace',cohort_id=row['cohort_id'],section='settings'))
 
 @app.post('/cohorts/<int:cohort_id>/status')
 @login_required
@@ -1377,9 +1510,10 @@ def cohort_delete(cohort_id):
         flash('Batch not found.','error'); return redirect(url_for('cohort_management'))
     has_records=conn.execute('''SELECT
         EXISTS(SELECT 1 FROM students WHERE cohort_id=?) OR
+        EXISTS(SELECT 1 FROM students WHERE cohort_id IS NULL AND LOWER(TRIM(cohort))=LOWER(TRIM(?))) OR
         EXISTS(SELECT 1 FROM cohort_prefix_mappings WHERE cohort_id=?) OR
         EXISTS(SELECT 1 FROM volunteer_applications WHERE LOWER(TRIM(batch))=LOWER(TRIM(?)))''',
-        (cohort_id,cohort_id,row['name'])).fetchone()[0]
+        (cohort_id,row['name'],cohort_id,row['name'])).fetchone()[0]
     if has_records:
         flash('This batch still has volunteers, registration mappings, or applications. Archive it to preserve its history.','error')
         return redirect(url_for('cohort_management'))
@@ -1391,6 +1525,13 @@ def cohort_delete(cohort_id):
 @app.post('/students/<int:sid>/cohort-assign')
 @login_required
 def student_cohort_assign(sid):
+    try: return_cohort_id=int(request.form.get('return_cohort_id','0'))
+    except (TypeError,ValueError): return_cohort_id=0
+    return_section=request.form.get('return_section','volunteers')
+    if return_section not in ('overview','volunteers','events','leadership','academic','reports','settings'): return_section='volunteers'
+    def back_to_batch():
+        if return_cohort_id: return redirect(url_for('cohort_workspace',cohort_id=return_cohort_id,section=return_section))
+        return redirect(url_for('cohort_management'))
     try: cohort_id=int(request.form.get('cohort_id',''))
     except (TypeError,ValueError): cohort_id=0
     conn=db(); student=conn.execute('SELECT cohort,department_id FROM students WHERE id=?',(sid,)).fetchone()
@@ -1401,12 +1542,12 @@ def student_cohort_assign(sid):
         cohort_args.extend(g.admin_department_ids)
     cohort=conn.execute(cohort_sql,cohort_args).fetchone()
     if not student or not cohort:
-        flash('Choose a valid student and cohort. No records were changed.','error'); return redirect(url_for('cohort_management'))
+        flash('Choose a valid student and cohort. No records were changed.','error'); return back_to_batch()
     if g.admin['role']=='department_admin' and student['department_id'] not in g.admin_department_ids: return 'Volunteer not found.',404
     conn.execute("UPDATE students SET cohort=?,cohort_id=?,cohort_verification='manual',updated_at=CURRENT_TIMESTAMP WHERE id=?",(cohort['name'],cohort_id,sid))
     audit('Student cohort manually confirmed','student',sid,student['cohort'],cohort['name']); conn.commit()
     flash(f'{cohort["name"]} was confirmed for this volunteer. Existing attendance and participation history was preserved.','success')
-    return redirect(url_for('cohort_management'))
+    return back_to_batch()
 
 @app.post('/students/import')
 @login_required
@@ -1971,6 +2112,13 @@ def ensure_cohort(conn, name, admission_year=None):
         return None
     conn.execute("INSERT OR IGNORE INTO cohorts(name,admission_year,status) VALUES(?,?,'active')",(label,admission_year))
     return conn.execute('SELECT id FROM cohorts WHERE name=?',(label,)).fetchone()['id']
+
+def cohort_mapping_for_register(conn, register_no):
+    key=normalize_register_no(register_no)
+    if not key: return None
+    return conn.execute('''SELECT c.id,c.name,c.admission_year,m.prefix FROM cohort_prefix_mappings m
+        JOIN cohorts c ON c.id=m.cohort_id WHERE m.active=1 AND c.status='active' AND ? LIKE m.prefix || '%'
+        ORDER BY LENGTH(m.prefix) DESC,m.prefix LIMIT 1''',(key,)).fetchone()
 
 def normalize_student_name(value):
     ascii_name=unicodedata.normalize('NFKD',str(value or '')).encode('ascii','ignore').decode('ascii').casefold()

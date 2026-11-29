@@ -1,51 +1,27 @@
 {% extends 'base.html' %}
-{% block title %}Batch management{% endblock %}
+{% block title %}Batch overview{% endblock %}
 {% block crumb %}BATCH MANAGEMENT{% endblock %}
 {% block content %}
-<div class="page-heading">
-  <div>
-    <div class="eyebrow">ORGANISATION CONTINUITY // INTAKE DIRECTORY</div>
-    <h1>Batch management</h1>
-    <p class="subhead">Keep each batch identity stable as volunteers progress through their university years.</p>
-  </div>
-  <a class="btn secondary" href="/students">Student directory</a>
-</div>
-
-<div class="stats-grid">
-  <article class="stat-card"><span class="stat-label">BATCHES</span><strong>{{cohorts|length}}</strong><span class="stat-foot">Active and archived intakes</span></article>
-  <article class="stat-card"><span class="stat-label">VOLUNTEERS TO REVIEW</span><strong>{{pending|length}}</strong><span class="stat-foot">Batch needs confirmation</span></article>
-</div>
-
-<section class="panel">
-  <div class="panel-head"><div><h2>Intake batches</h2><p>Archiving hides a batch from automatic assignment but preserves its records and history. Only empty batches can be deleted.</p></div></div>
-  <div class="table-scroll"><table>
-    <thead><tr><th>BATCH</th><th>ADMISSION YEAR</th><th>STATUS</th><th>VOLUNTEERS</th><th>ACTIVE</th><th>PENDING REVIEW</th><th>EVENT PARTICIPATIONS</th><th>ACTIONS</th></tr></thead>
-    <tbody>{% for c in cohorts %}<tr>
-      <td><a class="text-link" href="{{url_for('students',cohort=c.name)}}">{{c.name|display_batch}}</a></td>
-      <td>{{c.admission_year or 'Not set'}}</td><td><span class="badge {{'active' if c.status=='active' else 'inactive'}}">{{c.status|title}}</span></td>
-      <td>{{c.volunteer_count}}</td><td>{{c.active_count}}</td><td>{{c.pending_count}}</td><td>{{c.participation_count}}</td>
-      <td>{% if session.get('admin_role')=='super_admin' %}<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><form method="post" action="{{url_for('cohort_status_update',cohort_id=c.id)}}"><input type="hidden" name="_csrf_token" value="{{csrf_token}}"><input type="hidden" name="status" value="{{'archived' if c.status=='active' else 'active'}}"><button class="mini-btn" type="submit">{{'Archive' if c.status=='active' else 'Reactivate'}}</button></form><form method="post" action="{{url_for('cohort_delete',cohort_id=c.id)}}" onsubmit="return confirm('Permanently delete this empty batch? This cannot be undone.')"><input type="hidden" name="_csrf_token" value="{{csrf_token}}"><button class="mini-btn" type="submit" {% if c.volunteer_count or c.application_count %}disabled title="Remove linked volunteers and applications before deleting this batch."{% endif %}>Delete</button></form></div>{% else %}<span class="cell-sub">Managed by Super Admin</span>{% endif %}</td>
-    </tr>{% else %}<tr><td colspan="8" class="empty-cell">No batches are registered yet.</td></tr>{% endfor %}</tbody>
-  </table></div>
-</section>
-
-<div class="dashboard-grid">
-  <section class="panel">
-    <div class="panel-head"><div><h2>Add a batch</h2><p>Batch names remain stable when academic year and semester progress.</p></div></div>
-    <form class="form-grid" method="post" action="{{url_for('cohort_create')}}">
-      <input type="hidden" name="_csrf_token" value="{{csrf_token}}">
-      <label>Batch name<input name="name" required maxlength="100" placeholder="e.g. 2029 batch"></label>
-      <label>Admission year<input name="admission_year" type="number" min="2000" max="2200" placeholder="2029"></label>
-      <div class="modal-actions" style="grid-column:1/-1"><button class="btn primary" type="submit">Add batch</button></div>
-    </form>
+<div class="batch-page">
+  <header class="batch-page-head"><div><span class="batch-eyebrow">YRC SYS / BATCHES</span><h1>Batch overview</h1><p>Every intake, its volunteers, and its activity in one place.</p></div><a class="batch-primary" href="#create-batch">＋ Create new batch</a></header>
+  <section class="batch-stat-grid" aria-label="Batch summary">
+    <article class="batch-stat"><span>Total batches</span><strong>{{stats.batches}}</strong><small>All intakes</small></article>
+    <article class="batch-stat"><span>Total volunteers</span><strong>{{stats.volunteers}}</strong><small>Across visible batches</small></article>
+    <article class="batch-stat"><span>Active batches</span><strong>{{stats.active}}</strong><small>Available for assignment</small></article>
+    <article class="batch-stat"><span>Archived batches</span><strong>{{stats.archived}}</strong><small>History preserved</small></article>
+  </section>
+  <div class="batch-section-heading"><div><h2>Your batches</h2><p>Open a batch to manage its roster, activity, and settings.</p></div><span class="batch-count">{{cohorts|length}} total</span></div>
+  <section class="batch-card-grid">
+    {% for c in cohorts %}<article class="batch-card">
+      <div class="batch-card-top"><span class="batch-status {{'is-active' if c.status=='active' else 'is-archived'}}"><i></i>{{c.status|title}}</span><span class="batch-year">{{c.admission_year or 'Year not set'}}</span></div>
+      <h3>{{c.name|display_batch}}</h3><p class="batch-card-meta">Admission year {{c.admission_year or 'not set'}}</p>
+      <div class="batch-card-count"><strong>{{c.volunteer_count}}</strong><span>volunteers</span></div>
+      <div class="batch-card-foot"><span>{{c.active_count}} active volunteers</span><a href="{{url_for('cohort_workspace',cohort_id=c.id)}}">Open batch <span aria-hidden="true">→</span></a></div>
+    </article>{% else %}<div class="batch-empty"><h3>No batches yet</h3><p>Create your first intake to start organizing volunteers.</p></div>{% endfor %}
+  </section>
+  {% if pending %}<details class="batch-review-fold"><summary><span><strong>Review unassigned volunteers</strong><small>{{pending|length}} volunteer(s) need batch confirmation</small></span><b>Review list</b></summary><div class="batch-table-wrap"><table><thead><tr><th>Volunteer</th><th>Register number</th><th>Department</th><th>Current year</th><th>Confirm batch</th></tr></thead><tbody>{% for s in pending %}<tr><td>{{s.name}}</td><td>{{s.register_no}}</td><td>{{s.department}}</td><td>Year {{s.year}}</td><td><form class="batch-inline-form" method="post" action="{{url_for('student_cohort_assign',sid=s.id)}}"><input type="hidden" name="_csrf_token" value="{{csrf_token}}"><select name="cohort_id" required><option value="">Choose batch</option>{% for c in cohorts if c.status=='active' %}<option value="{{c.id}}" {{'selected' if s.suggested_cohort_id==c.id}}>{{c.name|display_batch}}</option>{% endfor %}</select><button class="batch-secondary" type="submit">Confirm</button></form></td></tr>{% endfor %}</tbody></table></div></details>{% endif %}
+  <section class="batch-create panel" id="create-batch"><div><span class="batch-eyebrow">GET STARTED</span><h2>Create a new batch</h2><p>Batch identity stays stable as volunteers progress through university.</p></div>
+    <form class="batch-create-form" method="post" action="{{url_for('cohort_create')}}"><input type="hidden" name="_csrf_token" value="{{csrf_token}}"><label>Batch name<input name="name" required maxlength="100" placeholder="e.g. 2029 Batch"></label><label>Admission year<input name="admission_year" type="number" min="2000" max="2200" placeholder="2029"></label><button class="batch-primary" type="submit">Create batch</button></form>
   </section>
 </div>
-
-<section class="panel">
-  <div class="panel-head"><div><h2>Pending batch verification</h2><p>These records were preserved without guessing their intake. Confirm a batch when the registration record is clear.</p></div><span class="count-pill">{{pending|length}} records</span></div>
-  <div class="table-scroll"><table><thead><tr><th>VOLUNTEER</th><th>REGISTER NO.</th><th>DEPARTMENT</th><th>CURRENT YEAR</th><th>EXISTING LABEL</th><th>ASSIGN BATCH</th></tr></thead><tbody>
-    {% for s in pending %}<tr><td>{{s.name}}</td><td>{{s.register_no}}</td><td>{{s.department}}</td><td>{{s.year}}</td><td>{{s.cohort|display_batch}}</td><td>{% if s.suggested_cohort_name %}<small class="cell-sub">Prefix suggests {{s.suggested_cohort_name|display_batch}}</small>{% endif %}<form class="event-filter" method="post" action="{{url_for('student_cohort_assign',sid=s.id)}}"><input type="hidden" name="_csrf_token" value="{{csrf_token}}"><select name="cohort_id" required aria-label="Assign batch to {{s.name}}"><option value="">Choose batch</option>{% for c in cohorts if c.status=='active' %}<option value="{{c.id}}" {{'selected' if s.suggested_cohort_id==c.id}}>{{c.name|display_batch}}</option>{% endfor %}</select><button class="btn secondary small" type="submit">Confirm</button></form></td></tr>
-    {% else %}<tr><td colspan="6" class="empty-cell">No volunteers are waiting for batch confirmation.</td></tr>{% endfor %}
-  </tbody></table></div>
-</section>
 {% endblock %}

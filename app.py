@@ -306,7 +306,7 @@ def csrf_context():
     return {'csrf_token':session['_csrf_token'],'can_review_registrations':can_review}
 
 DEPARTMENT_ADMIN_ENDPOINTS={
-    'dashboard','students','student_detail','student_edit','student_status','student_delete','student_remove','cohort_workspace','cohort_export','cohort_participation_export',
+    'dashboard','students','student_detail','student_edit','student_status','student_delete','student_remove','cohort_workspace','cohort_export','cohort_participation_export','cohort_student_unassign',
     'import_students','issue_student_credentials','cohort_management','cohort_create','student_cohort_assign',
     'events','event_detail','event_eligibility_update','event_delete','event_semester_update','recommend','select_student','select_multiple_students','import_event_participants',
     'remove_participant','attendance_page','attendance_event_csv','mark_attendance','mark_all_present',
@@ -1374,6 +1374,19 @@ def cohort_workspace(cohort_id):
         year_rows=year_rows,recent=recent,prefixes=prefixes,semesters=semesters,selected_semester=selected_semester,
         eligibility=eligibility,eligibility_summary=eligibility_summary,pending=pending,mapping_count=mapping_count,
         application_count=application_count,legacy_student_count=legacy_student_count,can_delete_batch=can_delete_batch)
+
+@app.post('/cohorts/<int:cohort_id>/students/<int:sid>/remove')
+@login_required
+def cohort_student_unassign(cohort_id,sid):
+    conn=db()
+    row=conn.execute('SELECT name,cohort,cohort_id FROM students WHERE id=?',(sid,)).fetchone()
+    if not row or row['cohort_id']!=cohort_id:
+        return 'Volunteer not found in this batch.',404
+    conn.execute("UPDATE students SET cohort='Pending verification',cohort_id=NULL,cohort_verification='pending',updated_at=CURRENT_TIMESTAMP WHERE id=? AND cohort_id=?",(sid,cohort_id))
+    audit('Volunteer returned for batch review','student',sid,row['cohort'],'Pending verification')
+    conn.commit()
+    flash(f'{row["name"]} was removed from this batch. Their volunteer profile and event history were preserved for batch review.','success')
+    return redirect(url_for('cohort_workspace',cohort_id=cohort_id,section='volunteers'))
 
 @app.get('/cohorts/<int:cohort_id>/export.csv')
 @login_required

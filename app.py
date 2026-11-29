@@ -723,7 +723,8 @@ def volunteer_track():
         reg=request.form.get('register_no','').strip().upper(); email=request.form.get('email','').strip().lower()
         application=db().execute('''SELECT a.status,a.rejection_reason,a.created_at,d.name department_name
             FROM volunteer_applications a JOIN departments d ON d.id=a.department_id
-            WHERE LOWER(a.register_no)=LOWER(?) AND LOWER(a.email)=LOWER(?)''',(reg,email)).fetchone()
+            WHERE LOWER(a.register_no)=LOWER(?) AND LOWER(a.email)=LOWER(?)
+            ORDER BY a.created_at DESC,a.id DESC LIMIT 1''',(reg,email)).fetchone()
         if not application: flash('No application matches those details.','error')
     return render_template('volunteer_track.html',application=application)
 
@@ -764,14 +765,21 @@ def registration_management():
 @app.post('/registrations/<int:application_id>/decision')
 @registration_manager_required
 def registration_decision(application_id):
-    conn=db(); row=conn.execute('SELECT * FROM volunteer_applications WHERE id=?',(application_id,)).fetchone()
-    if not row: return 'Application not found.',404
-    if g.admin['role']=='department_admin' and row['department_id'] not in g.admin_department_ids: return 'Application not found.',404
+    conn=db()
+    conn.execute('BEGIN' if USING_POSTGRES else 'BEGIN IMMEDIATE')
+    row=conn.execute('SELECT * FROM volunteer_applications WHERE id=?'+(' FOR UPDATE' if USING_POSTGRES else ''),(application_id,)).fetchone()
+    if not row:
+        conn.rollback()
+        return 'Application not found.',404
+    if g.admin['role']=='department_admin' and row['department_id'] not in g.admin_department_ids:
+        conn.rollback()
+        return 'Application not found.',404
     action=request.form.get('action'); note=request.form.get('reason','').strip()[:500]
     if action=='approve':
-        if row['status']!='PENDING_APPROVAL': flash('Only verified applications awaiting review can be approved.','error')
+        if row['status']!='PENDING_APPROVAL':
+            conn.rollback()
+            flash('Only pending applications awaiting review can be approved.','error')
         else:
-            if not USING_POSTGRES: conn.execute('BEGIN IMMEDIATE')
             try:
                 student=conn.execute('SELECT * FROM students WHERE LOWER(register_no)=LOWER(?)',(row['register_no'],)).fetchone()
                 cohort=conn.execute('SELECT id FROM cohorts WHERE name=?',(row['batch'],)).fetchone()
@@ -796,16 +804,39 @@ def registration_decision(application_id):
             except Exception as exc:
                 conn.rollback(); flash(str(exc) if isinstance(exc,ValueError) else 'Could not approve this application.','error')
     elif action=='reject':
-        if not note: flash('Enter a reason for rejection.','error')
+        if row['status']!='PENDING_APPROVAL':
+            conn.rollback()
+            flash('Only pending applications awaiting review can be rejected.','error')
+        elif not note:
+            conn.rollback()
+            flash('Enter a reason for rejection.','error')
         else:
-            conn.execute("UPDATE volunteer_applications SET status='REJECTED',rejection_reason=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",(note,application_id))
-            conn.execute("INSERT INTO volunteer_application_history(application_id,actor_admin_id,action,note) VALUES(?,?,'REJECTED',?)",(application_id,session['admin_id'],note)); conn.commit()
-            try: registration_email(row['email'],'Update on your KJU YRC application',f'Your application was not approved at this time. Reason: {note}')
-            except (RuntimeError,OSError,smtplib.SMTPException): pass
-            flash('Application rejected and the decision recorded.','success')
-    elif action=='reconsider' and row['status']=='REJECTED':
-        conn.execute("UPDATE volunteer_applications SET status='PENDING_APPROVAL',rejection_reason='',updated_at=CURRENT_TIMESTAMP WHERE id=?",(application_id,))
-        conn.execute("INSERT INTO volunteer_application_history(application_id,actor_admin_id,action,note) VALUES(?,?,'RECONSIDERED',?)",(application_id,session['admin_id'],note)); conn.commit(); flash('Application returned to the review queue.','success')
+            updated=conn.execute("UPDATE volunteer_applications SET status='REJECTED',rejection_reason=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='PENDING_APPROVAL'",(note,application_id))
+            if updated.rowcount!=1:
+                conn.rollback()
+                flash('Application is no longer pending review. No rejection was recorded.','error')
+            else:
+                conn.execute("INSERT INTO volunteer_application_history(application_id,actor_admin_id,action,note) VALUES(?,?,'REJECTED',?)",(application_id,session['admin_id'],note)); conn.commit()
+                notice_sent=notify_registration_decision(application_id,row['email'],'Update on your KJU YRC application',f'Your application was not approved at this time. Reason: {note}')
+                flash('Application rejected and the decision recorded.' if notice_sent else 'Application rejected, but the email notice could not be sent. Check SMTP settings.','success' if notice_sent else 'error')
+    elif action=='reconsider':
+        if row['status']!='REJECTED':
+            conn.rollback()
+            flash('Only rejected applications can be returned to review.','error')
+        else:
+            try:
+                updated=conn.execute("UPDATE volunteer_applications SET status='PENDING_APPROVAL',rejection_reason='',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='REJECTED'",(application_id,))
+            except DB_INTEGRITY_ERROR:
+                conn.rollback()
+                flash('An active application already uses this registration number, email, or mobile number.','error')
+            else:
+                if updated.rowcount!=1:
+                    conn.rollback()
+                    flash('Application is no longer rejected. No change was made.','error')
+                else:
+                    conn.execute("INSERT INTO volunteer_application_history(application_id,actor_admin_id,action,note) VALUES(?,?,'RECONSIDERED',?)",(application_id,session['admin_id'],note)); conn.commit(); flash('Application returned to the review queue.','success')
+    else:
+        conn.rollback()
     return redirect(url_for('registration_management'))
 
 @app.post('/registrations/<int:application_id>/delete')
@@ -1402,7 +1433,7 @@ def import_students():
         flash('The CSV has no student rows. No students were imported.','error'); return redirect(url_for('students'))
     conn=db()
     try:
-        records=[record[:11]+(ensure_cohort(conn,record[10]) if record[12]=='manual' else record[11],record[12]) for record in records]
+        records=[record[:11]+(record[11],ensure_cohort(conn,record[11]) if record[13]=='manual' else record[12],record[13]) for record in records]
         conn.executemany('INSERT INTO students(register_no,name,department,department_id,department_verification,class_name,section,year,email,phone,yrc_status,cohort,cohort_id,cohort_verification) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',records)
         audit('Student CSV imported','student',0,'',f'{len(records)} added'); conn.commit()
     except DB_INTEGRITY_ERROR:

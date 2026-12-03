@@ -1,0 +1,70 @@
+{% extends 'base.html' %}
+{% block title %}QR Attendance · {{event.name}}{% endblock %}
+{% block crumb %}<a href="{{url_for('event_detail',eid=event.id)}}">{{event.name}}</a> / QR ATTENDANCE{% endblock %}
+
+{% block content %}
+<style>
+.qr-layout{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(300px,.8fr);gap:18px;align-items:start}
+.qr-reader-wrap{position:relative;overflow:hidden;border:1px solid var(--border-medium);border-radius:var(--radius-lg);background:#08080c;min-height:260px}
+#qr-reader{width:100%;min-height:260px}
+#qr-reader video{object-fit:cover}
+#qr-reader__dashboard_section_csr button,#qr-reader__dashboard_section_swaplink{display:none!important}
+.qr-actions,.qr-stat-grid,.qr-device-row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.qr-actions{margin-top:12px}
+.qr-stat-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:16px}
+.qr-stat{padding:14px;border:1px solid var(--border-subtle);border-radius:var(--radius-md);background:rgba(255,255,255,.035)}
+.qr-stat strong{display:block;font-size:25px;color:#fff}.qr-stat span,.qr-muted{color:var(--text-muted);font-size:12px}
+.qr-message{min-height:48px;margin-top:12px;padding:13px 15px;border-radius:var(--radius-md);border:1px solid var(--border-medium);background:rgba(255,255,255,.04);font-weight:700}
+.qr-message.success{border-color:rgba(52,211,153,.55);color:#a7f3d0}.qr-message.error{border-color:rgba(248,113,113,.55);color:#fecaca}
+.qr-list{display:grid;gap:8px;margin:0;padding:0;list-style:none}.qr-list li{display:flex;justify-content:space-between;gap:12px;padding:9px 0;border-bottom:1px solid var(--border-subtle)}
+.qr-list li:last-child{border-bottom:0}.qr-list strong{font-size:13px}.qr-list small{display:block;color:var(--text-muted);font-size:11px}
+.qr-hidden{display:none!important}
+@media(max-width:850px){.qr-layout{grid-template-columns:1fr}.qr-stat-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:480px){.qr-stat{padding:11px}.qr-stat strong{font-size:22px}.qr-reader-wrap,#qr-reader{min-height:220px}}
+</style>
+
+<div class="backline"><a class="text-link" href="{{url_for('event_detail',eid=event.id)}}">&larr; Return to event workspace</a></div>
+<div class="page-heading" style="margin-top:14px"><div><div class="eyebrow">ENTRY ATTENDANCE · {{event.event_date}}</div><h1>QR attendance</h1><p class="subhead">{{event.name}}{% if event.status=='Cancelled' %} · Cancelled{% endif %}</p></div>
+  {% if attendance_session %}<span id="sessionBadge" class="badge active">SESSION ACTIVE</span>{% else %}<span id="sessionBadge" class="badge absent">SESSION CLOSED</span>{% endif %}
+</div>
+
+{% if not attendance_session %}
+<section class="panel" style="max-width:760px"><div class="panel-head"><div><h2>Start event check-in</h2><p>Starting opens one shared attendance session for all authorised coordinators.</p></div></div>
+  {% if event.status=='Cancelled' %}<p class="qr-muted">Cancelled events cannot start attendance.</p>{% else %}
+  <form method="post" action="{{url_for('qr_attendance_start',eid=event.id)}}"><input type="hidden" name="_csrf_token" value="{{csrf_token}}"><button class="btn primary" type="submit">Start attendance session</button></form>
+  {% endif %}
+</section>
+{% else %}
+<div class="qr-stat-grid" aria-label="Live attendance statistics">
+  <div class="qr-stat"><strong id="registeredCount">—</strong><span>Registered</span></div>
+  <div class="qr-stat"><strong id="presentCount">—</strong><span>Present</span></div>
+  <div class="qr-stat"><strong id="absentCount">—</strong><span>Marked absent</span></div>
+  <div class="qr-stat"><strong id="pendingCount">—</strong><span>Not yet present</span></div>
+</div>
+<div class="qr-layout">
+  <section class="panel"><div class="panel-head"><div><h2>Scan university ID</h2><p>Scan the QR already printed on the volunteer's KJU ID card.</p></div></div>
+    <div id="qr-reader" class="qr-reader-wrap" aria-label="QR camera preview"></div>
+    <div class="qr-actions">
+      <button class="btn primary" id="scannerStart" type="button">Start scanner</button>
+      <button class="btn secondary" id="scannerStop" type="button" disabled>Stop scanner</button>
+      <button class="btn secondary" id="cameraSwitch" type="button" disabled>Switch camera</button>
+      <button class="btn secondary qr-hidden" id="torchToggle" type="button" aria-pressed="false">Flashlight</button>
+    </div>
+    <div id="scanMessage" class="qr-message" role="status" aria-live="polite">Start the scanner when the camera is ready.</div>
+    <div class="qr-actions"><button id="retryScan" class="btn secondary qr-hidden" type="button">Retry last scan</button>
+      <span class="qr-muted">Camera access requires HTTPS and your permission. QR data is checked by the server.</span></div>
+  </section>
+  <aside class="panel"><div class="panel-head"><div><h2>Live session</h2><p id="sessionStarted">Started {{attendance_session.started_at}}</p></div></div>
+    <h3 style="margin:8px 0">Connected coordinators</h3><ul id="deviceList" class="qr-list"><li class="qr-muted">Waiting for coordinator devices…</li></ul>
+    <h3 style="margin:20px 0 8px">Recently scanned</h3><ul id="recentList" class="qr-list"><li class="qr-muted">No scans recorded in this session.</li></ul>
+    <form method="post" action="{{url_for('qr_attendance_stop',eid=event.id)}}" style="margin-top:20px"><input type="hidden" name="_csrf_token" value="{{csrf_token}}"><button class="btn danger" type="submit" data-confirm="Close QR attendance for all coordinators? Saved attendance will remain.">Stop attendance session</button></form>
+  </aside>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<script src="{{url_for('static',filename='qr-attendance.js',v='1.0.0')}}" defer></script>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+{% if attendance_session %}<script>window.YRCQrConfig={{ {'eventId':event.id,'csrfToken':csrf_token,'statusUrl':url_for('qr_attendance_status',eid=event.id),'scanUrl':url_for('qr_attendance_scan',eid=event.id),'presenceUrl':url_for('qr_attendance_presence',eid=event.id)}|tojson }};</script>{% endif %}
+{% endblock %}

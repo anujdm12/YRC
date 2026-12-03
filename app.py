@@ -7,6 +7,8 @@ import io
 import json
 import re
 import unicodedata
+import smtplib
+from email.message import EmailMessage
 from datetime import datetime, date
 from functools import wraps
 from flask import Flask, g, render_template, request, redirect, url_for, session, flash, jsonify, Response
@@ -22,6 +24,14 @@ app.secret_key = os.getenv('SECRET_KEY') or secrets.token_hex(32)
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax',
                   SESSION_COOKIE_SECURE=os.getenv('COOKIE_SECURE', '0') == '1')
 app.config['MAX_CONTENT_LENGTH'] = 5 * 1024 * 1024
+
+@app.after_request
+def add_security_headers(response):
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('X-Frame-Options', 'DENY')
+    response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
+    return response
+
 DB_PATH = os.getenv('DATABASE_PATH', 'yrc.db')
 ELIGIBILITY_EVENT_THRESHOLD = 3
 @app.context_processor
@@ -43,6 +53,7 @@ CREATE TABLE IF NOT EXISTS cohorts(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT 
 CREATE TABLE IF NOT EXISTS cohort_departments(cohort_id INTEGER NOT NULL REFERENCES cohorts(id) ON DELETE CASCADE, department_id INTEGER NOT NULL REFERENCES departments(id) ON DELETE CASCADE, created_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(cohort_id,department_id));
 CREATE TABLE IF NOT EXISTS cohort_prefix_mappings(prefix TEXT PRIMARY KEY, cohort_id INTEGER NOT NULL REFERENCES cohorts(id), active INTEGER NOT NULL DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS students(id INTEGER PRIMARY KEY, register_no TEXT UNIQUE NOT NULL, name TEXT NOT NULL, department TEXT NOT NULL, department_id INTEGER REFERENCES departments(id), department_verification TEXT NOT NULL DEFAULT 'pending', class_name TEXT NOT NULL DEFAULT '', section TEXT NOT NULL DEFAULT '', year INTEGER NOT NULL, email TEXT, phone TEXT, yrc_status TEXT NOT NULL DEFAULT 'Active', cohort TEXT NOT NULL DEFAULT '2026 batch', cohort_id INTEGER REFERENCES cohorts(id), cohort_verification TEXT NOT NULL DEFAULT 'pending', created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE INDEX IF NOT EXISTS idx_students_register_normalized ON students(LOWER(TRIM(register_no)));
 CREATE TABLE IF NOT EXISTS department_transfers(id INTEGER PRIMARY KEY, student_id INTEGER NOT NULL REFERENCES students(id), from_department_id INTEGER REFERENCES departments(id), to_department_id INTEGER NOT NULL REFERENCES departments(id), approved_by INTEGER REFERENCES admins(id), performed_by INTEGER REFERENCES admins(id), reason TEXT NOT NULL DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS student_accounts(id INTEGER PRIMARY KEY, student_id INTEGER UNIQUE NOT NULL REFERENCES students(id) ON DELETE CASCADE, password_hash TEXT NOT NULL, session_token TEXT NOT NULL DEFAULT '', updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, name TEXT NOT NULL, description TEXT, event_date TEXT NOT NULL, start_time TEXT, end_time TEXT, venue TEXT, max_participants INTEGER, deadline TEXT, status TEXT NOT NULL DEFAULT 'Upcoming', semester INTEGER, counts_for_eligibility INTEGER NOT NULL DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -50,6 +61,12 @@ CREATE TABLE IF NOT EXISTS event_departments(event_id INTEGER NOT NULL REFERENCE
 CREATE TABLE IF NOT EXISTS event_participants(id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE, student_id INTEGER NOT NULL REFERENCES students(id), selection_status TEXT NOT NULL DEFAULT 'Selected', selected_at TEXT DEFAULT CURRENT_TIMESTAMP, selected_by INTEGER, UNIQUE(event_id,student_id));
 CREATE TABLE IF NOT EXISTS selection_history(id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL, student_id INTEGER NOT NULL, decision TEXT NOT NULL, attended_count INTEGER NOT NULL DEFAULT 0, seat_offers INTEGER NOT NULL DEFAULT 0, priority_score INTEGER NOT NULL DEFAULT 0, tie_break TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', decided_by INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS attendance(id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL, student_id INTEGER NOT NULL, status TEXT NOT NULL, marked_at TEXT DEFAULT CURRENT_TIMESTAMP, marked_by INTEGER, credit_points INTEGER NOT NULL DEFAULT 0, UNIQUE(event_id,student_id), FOREIGN KEY(event_id,student_id) REFERENCES event_participants(event_id,student_id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS attendance_sessions(id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE, status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','closed')), started_by INTEGER REFERENCES admins(id), started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, ended_by INTEGER REFERENCES admins(id), ended_at TEXT, UNIQUE(id,event_id));
+CREATE UNIQUE INDEX IF NOT EXISTS idx_attendance_sessions_one_active ON attendance_sessions(event_id) WHERE status='active';
+CREATE TABLE IF NOT EXISTS attendance_session_devices(session_id INTEGER NOT NULL REFERENCES attendance_sessions(id) ON DELETE CASCADE, device_key TEXT NOT NULL, admin_id INTEGER NOT NULL REFERENCES admins(id), device_label TEXT NOT NULL DEFAULT 'Coordinator device', connected_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(session_id,device_key));
+CREATE TABLE IF NOT EXISTS qr_attendance_scans(session_id INTEGER NOT NULL, event_id INTEGER NOT NULL, student_id INTEGER NOT NULL, scanned_by INTEGER REFERENCES admins(id), scanned_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(session_id,student_id), FOREIGN KEY(session_id,event_id) REFERENCES attendance_sessions(id,event_id) ON DELETE CASCADE, FOREIGN KEY(event_id,student_id) REFERENCES event_participants(event_id,student_id) ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS idx_qr_scans_recent ON qr_attendance_scans(session_id,scanned_at);
+CREATE INDEX IF NOT EXISTS idx_attendance_devices_seen ON attendance_session_devices(session_id,last_seen);
 CREATE TABLE IF NOT EXISTS login_attempts(id INTEGER PRIMARY KEY, username TEXT NOT NULL, attempted_at INTEGER NOT NULL, success INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS admin_audit_logs(id INTEGER PRIMARY KEY, admin_id INTEGER, action TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id INTEGER, old_value TEXT, new_value TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS participation_import_batches(id TEXT PRIMARY KEY, admin_id INTEGER NOT NULL, filename TEXT NOT NULL, response_count INTEGER NOT NULL DEFAULT 0, unique_respondents INTEGER NOT NULL DEFAULT 0, repeated_respondents INTEGER NOT NULL DEFAULT 0, missing_register_count INTEGER NOT NULL DEFAULT 0, record_count INTEGER NOT NULL DEFAULT 0, imported_count INTEGER NOT NULL DEFAULT 0, skipped_count INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'Preview', created_at TEXT DEFAULT CURRENT_TIMESTAMP, completed_at TEXT);
@@ -310,6 +327,7 @@ DEPARTMENT_ADMIN_ENDPOINTS={
     'import_students','issue_student_credentials','cohort_management','cohort_create','student_cohort_assign',
     'events','event_detail','event_eligibility_update','event_delete','event_semester_update','recommend','select_student','select_multiple_students','import_event_participants',
     'remove_participant','attendance_page','attendance_event_csv','mark_attendance','mark_all_present',
+    'qr_attendance','qr_attendance_start','qr_attendance_stop','qr_attendance_status','qr_attendance_scan','qr_attendance_presence',
     'semester_list','semester_detail','semester_report_csv','eligibility','event_permanent_delete',
     'registration_management','registration_decision','registration_export','registration_delete',
 }
@@ -2083,6 +2101,163 @@ def attendance_page():
         WHERE a.status='Present' AND e.status<>'Cancelled' AND '''+student_scope,tuple(ids)).fetchone()
     return render_template('attendance.html',events=rows,pending=pending,summary=summary)
 
+def _qr_scope_sql(student_alias='s'):
+    if g.admin['role']=='department_admin':
+        return f" AND {student_alias}.department_id IN ({','.join('?' for _ in g.admin_department_ids)})",tuple(g.admin_department_ids)
+    return '',()
+
+@app.get('/events/<int:eid>/attendance/qr')
+@login_required
+def qr_attendance(eid):
+    conn=db()
+    event=conn.execute('SELECT id,name,event_date,status FROM events WHERE id=?',(eid,)).fetchone()
+    if not event:
+        return 'Event not found.',404
+    active=conn.execute("SELECT id,started_at,started_by FROM attendance_sessions WHERE event_id=? AND status='active'",(eid,)).fetchone()
+    return render_template('attendance_qr.html',event=event,attendance_session=active)
+
+@app.post('/events/<int:eid>/attendance/qr/start')
+@login_required
+def qr_attendance_start(eid):
+    conn=db()
+    event=conn.execute('SELECT id,status FROM events WHERE id=?',(eid,)).fetchone()
+    if not event:
+        return 'Event not found.',404
+    if event['status']=='Cancelled':
+        flash('Attendance cannot be started for a cancelled event.','error')
+        return redirect(url_for('event_detail',eid=eid))
+    try:
+        cur=conn.execute("INSERT INTO attendance_sessions(event_id,status,started_by) VALUES(?,'active',?)",(eid,session['admin_id']))
+        audit('QR attendance session started','attendance_session',cur.lastrowid,'','active')
+        conn.commit()
+    except DB_INTEGRITY_ERROR:
+        conn.rollback()
+        flash('An attendance session is already active for this event.','error')
+    return redirect(url_for('qr_attendance',eid=eid))
+
+@app.post('/events/<int:eid>/attendance/qr/stop')
+@login_required
+def qr_attendance_stop(eid):
+    conn=db()
+    active=conn.execute("SELECT id FROM attendance_sessions WHERE event_id=? AND status='active'",(eid,)).fetchone()
+    if not active:
+        flash('There is no active QR attendance session.','error')
+        return redirect(url_for('qr_attendance',eid=eid))
+    conn.execute("UPDATE attendance_sessions SET status='closed',ended_by=?,ended_at=CURRENT_TIMESTAMP WHERE id=? AND status='active'",(session['admin_id'],active['id']))
+    conn.execute('DELETE FROM attendance_session_devices WHERE session_id=?',(active['id'],))
+    audit('QR attendance session stopped','attendance_session',active['id'],'active','closed')
+    conn.commit()
+    flash('QR attendance is closed. Saved attendance remains in the event record.','success')
+    return redirect(url_for('qr_attendance',eid=eid))
+
+@app.get('/events/<int:eid>/attendance/qr/status')
+@login_required
+def qr_attendance_status(eid):
+    conn=db(); event=conn.execute('SELECT id,status FROM events WHERE id=?',(eid,)).fetchone()
+    if not event:
+        return jsonify({'status':'NOT_FOUND'}),404
+    active=conn.execute("SELECT id,started_at FROM attendance_sessions WHERE event_id=? AND status='active'",(eid,)).fetchone()
+    if not active or event['status']=='Cancelled':
+        return jsonify({'status':'CLOSED','registered':0,'present':0,'absent':0,'not_yet_present':0,'recent':[],'devices':[]})
+    scope,scope_args=_qr_scope_sql()
+    counts=conn.execute('''SELECT COUNT(*) registered,
+        SUM(CASE WHEN a.status='Present' THEN 1 ELSE 0 END) present,
+        SUM(CASE WHEN a.status='Absent' THEN 1 ELSE 0 END) absent
+        FROM event_participants p JOIN students s ON s.id=p.student_id
+        LEFT JOIN attendance a ON a.event_id=p.event_id AND a.student_id=p.student_id
+        WHERE p.event_id=? AND p.selection_status='Selected' AND s.yrc_status='Active' '''+scope,(eid,*scope_args)).fetchone()
+    recent=conn.execute('''SELECT s.name,s.register_no,q.scanned_at,COALESCE(NULLIF(a.display_name,''),a.username) coordinator
+        FROM qr_attendance_scans q JOIN students s ON s.id=q.student_id
+        LEFT JOIN admins a ON a.id=q.scanned_by
+        WHERE q.session_id=? '''+scope+'''
+        ORDER BY q.scanned_at DESC LIMIT 12''',(active['id'],*scope_args)).fetchall()
+    device_cutoff=datetime.utcfromtimestamp(time.time()-60).strftime('%Y-%m-%d %H:%M:%S')
+    devices=conn.execute('''SELECT d.device_key,d.device_label,d.connected_at,d.last_seen,a.display_name,a.username
+        FROM attendance_session_devices d JOIN admins a ON a.id=d.admin_id
+        WHERE d.session_id=? AND d.last_seen>=?
+        ORDER BY d.last_seen DESC''',(active['id'],device_cutoff)).fetchall()
+    registered=int(counts['registered'] or 0); present=int(counts['present'] or 0); absent=int(counts['absent'] or 0)
+    return jsonify({'status':'ACTIVE','session_id':active['id'],'started_at':active['started_at'],
+        'registered':registered,'present':present,'absent':absent,
+        'not_yet_present':max(0,registered-present-absent),
+        'recent':[{'name':row['name'],'register_no':row['register_no'],'scanned_at':row['scanned_at'],'coordinator':row['coordinator'] or 'Coordinator'} for row in recent],
+        'devices':[{'label':row['device_label'],'coordinator':row['display_name'] or row['username'],'last_seen':row['last_seen']} for row in devices]})
+
+@app.post('/events/<int:eid>/attendance/qr/presence')
+@login_required
+def qr_attendance_presence(eid):
+    device_key=request.form.get('device_key','').strip().lower()
+    device_label=request.form.get('device_label','').strip()
+    if not re.fullmatch(r'[a-f0-9-]{20,64}',device_key):
+        return jsonify({'status':'INVALID_DEVICE'}),400
+    if not device_label or len(device_label)>80 or any(ord(char)<32 for char in device_label):
+        device_label='Coordinator device'
+    active=db().execute("SELECT id FROM attendance_sessions WHERE event_id=? AND status='active'",(eid,)).fetchone()
+    if not active:
+        return jsonify({'status':'CLOSED'}),409
+    db().execute('''INSERT INTO attendance_session_devices(session_id,device_key,admin_id,device_label)
+        VALUES(?,?,?,?) ON CONFLICT(session_id,device_key) DO UPDATE SET admin_id=excluded.admin_id,
+        device_label=excluded.device_label,last_seen=CURRENT_TIMESTAMP''',
+        (active['id'],device_key,session['admin_id'],device_label))
+    db().commit()
+    return jsonify({'status':'ACTIVE'})
+
+@app.post('/events/<int:eid>/attendance/qr/scan')
+@login_required
+def qr_attendance_scan(eid):
+    payload=request.form.get('register_no','')
+    device_key=request.form.get('device_key','').strip().lower()
+    register_no=payload.strip()
+    if (not register_no or len(register_no)>80 or
+        any(ord(char)<32 or ord(char)==127 for char in register_no) or
+        not re.fullmatch(r'[a-f0-9-]{20,64}',device_key)):
+        return jsonify({'status':'INVALID_QR'}),400
+    conn=db()
+    try:
+        if not USING_POSTGRES:
+            conn.execute('BEGIN IMMEDIATE')
+        lock=' FOR UPDATE OF es' if USING_POSTGRES else ''
+        active=conn.execute("SELECT es.id FROM attendance_sessions es JOIN events e ON e.id=es.event_id WHERE es.event_id=? AND es.status='active' AND e.status<>'Cancelled'"+lock,(eid,)).fetchone()
+        if not active:
+            conn.rollback()
+            return jsonify({'status':'CLOSED'}),409
+        scope,scope_args=_qr_scope_sql()
+        students=conn.execute('''SELECT s.id,s.name,s.register_no,s.yrc_status,p.selection_status
+            FROM students s LEFT JOIN event_participants p ON p.student_id=s.id AND p.event_id=?
+            WHERE LOWER(TRIM(s.register_no))=LOWER(?) '''+scope+' LIMIT 2',
+            (eid,register_no,*scope_args)).fetchall()
+        if not students:
+            conn.rollback(); return jsonify({'status':'NOT_FOUND'}),404
+        if len(students)>1:
+            conn.rollback(); return jsonify({'status':'AMBIGUOUS'}),409
+        student=students[0]
+        if student['yrc_status']!='Active':
+            conn.rollback(); return jsonify({'status':'NOT_ELIGIBLE'}),409
+        was_enrolled=student['selection_status']=='Selected'
+        if not was_enrolled:
+            conn.execute('''INSERT INTO event_participants(event_id,student_id,selection_status,selected_by)
+                VALUES(?,?,'Selected',?) ON CONFLICT(event_id,student_id) DO UPDATE SET
+                selection_status='Selected',selected_at=CURRENT_TIMESTAMP,selected_by=excluded.selected_by''',
+                (eid,student['id'],session['admin_id']))
+            audit('Participant enrolled by QR check-in','event',eid,'',student['id'])
+        existing=conn.execute('SELECT status FROM attendance WHERE event_id=? AND student_id=?',(eid,student['id'])).fetchone()
+        if existing and existing['status']=='Present':
+            conn.commit()
+            return jsonify({'status':'DUPLICATE','name':student['name'],'register_no':student['register_no']}),200
+        conn.execute('''INSERT INTO attendance(event_id,student_id,status,marked_by) VALUES(?,?,'Present',?)
+            ON CONFLICT(event_id,student_id) DO UPDATE SET status='Present',marked_at=CURRENT_TIMESTAMP,marked_by=excluded.marked_by''',
+            (eid,student['id'],session['admin_id']))
+        conn.execute('''INSERT INTO qr_attendance_scans(session_id,event_id,student_id,scanned_by)
+            VALUES(?,?,?,?) ON CONFLICT(session_id,student_id) DO UPDATE SET
+            scanned_by=excluded.scanned_by,scanned_at=CURRENT_TIMESTAMP''',
+            (active['id'],eid,student['id'],session['admin_id']))
+        conn.commit()
+        return jsonify({'status':'SUCCESS','name':student['name'],'register_no':student['register_no']}),201
+    except DB_ERROR:
+        conn.rollback()
+        app.logger.exception('QR attendance write failed for event %s',eid)
+        return jsonify({'status':'CONNECTION_ERROR','retry':True}),503
+
 @app.get('/attendance/export/<int:eid>.csv')
 @login_required
 def attendance_event_csv(eid):
@@ -2560,8 +2735,13 @@ def event_delete(eid):
     conn=db(); event=conn.execute('SELECT name FROM events WHERE id=?',(eid,)).fetchone()
     if not event:
         flash('Event was already deleted.','error'); return redirect(url_for('events'))
+    active_sessions=conn.execute("SELECT id FROM attendance_sessions WHERE event_id=? AND status='active'",(eid,)).fetchall()
     conn.execute("UPDATE events SET status='Cancelled' WHERE id=?",(eid,))
+    conn.execute("DELETE FROM attendance_session_devices WHERE session_id IN (SELECT id FROM attendance_sessions WHERE event_id=? AND status='active')",(eid,))
+    conn.execute("UPDATE attendance_sessions SET status='closed',ended_by=?,ended_at=CURRENT_TIMESTAMP WHERE event_id=? AND status='active'",(session['admin_id'],eid))
     audit('Event cancelled','event',eid,event['name'],'Cancelled')
+    for active_session in active_sessions:
+        audit('QR attendance session closed because event was cancelled','attendance_session',active_session['id'],'active','closed')
     conn.commit(); flash('Event cancelled. Its participation and verification history was preserved.','success')
     return redirect(url_for('events'))
 

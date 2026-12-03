@@ -54,6 +54,12 @@ class VolunteerPortalTests(unittest.TestCase):
             session['username'] = 'Test Admin'
             session['_csrf_token'] = 'test-token'
 
+    def test_security_headers_are_added_to_responses(self):
+        response = portal.app.test_client().get('/login')
+        self.assertEqual('nosniff', response.headers.get('X-Content-Type-Options'))
+        self.assertEqual('DENY', response.headers.get('X-Frame-Options'))
+        self.assertEqual('strict-origin-when-cross-origin', response.headers.get('Referrer-Policy'))
+
     @classmethod
     def tearDownClass(cls):
         with portal.app.app_context():

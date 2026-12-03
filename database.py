@@ -53,7 +53,7 @@ class CursorProxy:
 
 
 class PostgresConnection:
-    _RETURNING_TABLES = {'admins', 'students', 'events', 'student_convenors', 'cohorts', 'departments', 'department_transfers', 'department_leadership_appointments', 'volunteer_applications'}
+    _RETURNING_TABLES = {'admins', 'students', 'events', 'attendance_sessions', 'student_convenors', 'cohorts', 'departments', 'department_transfers', 'department_leadership_appointments', 'volunteer_applications'}
 
     def __init__(self, connection):
         self._connection = connection
@@ -63,7 +63,9 @@ class PostgresConnection:
         schema = re.sub(r'\bid INTEGER PRIMARY KEY\b', 'id BIGSERIAL PRIMARY KEY', schema)
         schema = re.sub(r'\bINTEGER\b', 'BIGINT', schema)
         schema = re.sub(r'\bREAL\b', 'DOUBLE PRECISION', schema)
-        schema = re.sub(r'\bTEXT DEFAULT CURRENT_TIMESTAMP\b', 'TEXT DEFAULT (CURRENT_TIMESTAMP::text)', schema, flags=re.IGNORECASE)
+        schema = re.sub(r'\bTEXT(\s+NOT NULL)? DEFAULT CURRENT_TIMESTAMP\b',
+                        lambda match: 'TEXT' + (match.group(1) or '') + ' DEFAULT (CURRENT_TIMESTAMP::text)',
+                        schema, flags=re.IGNORECASE)
         return schema
 
     def execute(self, sql, parameters=()):

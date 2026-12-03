@@ -172,6 +172,12 @@
 </dialog>
 {% endif %}
 
+<section class="panel" style="margin-bottom:18px">
+  <div class="panel-head"><div><h2>QR event attendance</h2><p>Use existing university ID QR codes for shared, entry-only check-in across coordinator devices.</p></div>
+    <a class="btn primary" href="{{url_for('qr_attendance',eid=event.id)}}">Open QR attendance</a>
+  </div>
+</section>
+
 <section class="panel">
   <div class="panel-head">
     <div>
